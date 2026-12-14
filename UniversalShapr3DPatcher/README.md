@@ -8,6 +8,13 @@ as the patterns still match).
 > Use it only on your own computer and at your own risk. The patcher modifies the
 > memory of the running app; it does not change any data on Shapr3D's servers.
 
+# My Crackme #1 (educational)
+
+A small reverse-engineering exercise: a self-contained binary with a fake
+license check, built for learning purposes.
+
+**Educational use only.** This project targets a binary is intended solely as a reversing/patching exercise. It is not designed for, and must not be used against, any commercial software. No license keys, DRM, or third-party products are involved.
+
 ## Tested On
 
 - 26.230.12636.0 #8b646307
