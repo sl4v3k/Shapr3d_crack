@@ -20,7 +20,7 @@ license check, built for learning purposes.
 - 26.230.12636.0 #8b646307
 - 26.231.12704.0 #965bd644
 
-## Obserwation
+## Observation
 
 Patched Once, doesnt need patching on next run. Strange... please confirm and let me know.
 
