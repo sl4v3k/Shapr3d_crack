@@ -8,6 +8,15 @@ as the patterns still match).
 > Use it only on your own computer and at your own risk. The patcher modifies the
 > memory of the running app; it does not change any data on Shapr3D's servers.
 
+## Tested On
+
+- 26.230.12636.0 #8b646307
+- 26.231.12704.0 #965bd644
+
+## Obserwation
+
+Patched Once, doesnt need patching on next run. Strange... please confirm and let me know.
+
 ## Requirements
 
 - Windows 10/11 (x64)
