@@ -539,6 +539,19 @@ struct PlanLayout {
     uint32_t flagOffset = 0x35;
     uint32_t planOffset = 0x94;
     uint64_t patternRva = 0;
+
+    // Path to MTUserProperties (the object that holds the account's
+    // Nullable<SubscriptionInfo>, the actual license object):
+    //   manager + propsManagerOffset -> holder
+    //   holder  + propsHolderOffset  -> MTUserProperties
+    //   MTUserProperties + subscriptionOffset -> 88-byte Nullable block
+    // Values are derived from the page-fill function (sub_1825D57F0 in
+    // 26.221 / sub_18260BA00 in 26.231), so they survive rebuilds.
+    bool subscriptionDerived = false;
+    uint32_t propsManagerOffset = 0x28;
+    uint32_t propsHolderOffset = 0x10;
+    uint32_t subscriptionOffset = 0x38;
+    uint64_t subscriptionPatternRva = 0;
 };
 
 static bool DerivePlanLayout(const std::vector<uint8_t>& text, uint64_t textRva,
@@ -585,6 +598,54 @@ static bool DerivePlanLayout(const std::vector<uint8_t>& text, uint64_t textRva,
 
     layout.staticRva = staticRva;
     layout.valid = true;
+
+    // Locate the MTUserProperties fill function.  Shape (26.221 / 26.231):
+    //   mov  rcx,[manager+0x28]
+    //   mov  rcx,[rcx+0x10]
+    //   lea  rdx,[type handle]
+    //   call IsInstanceOfClass
+    //   mov  r8d,0x58            ; sizeof(Nullable<SubscriptionInfo>) = 88
+    //   test rax,rax
+    //   jne  ...
+    //   lea  rbx,[rax+0x38]      ; subscription block offset
+    //
+    // Register numbers and the offsets are wildcarded; the offsets are read
+    // from the matched code.  If a rebuild changes the shape, the runtime
+    // fingerprint scan in ResolveUserProperties still finds the object with
+    // the default offsets below.
+    struct PropsPattern { const char* text; int firstDisp; int secondDisp; };
+    static const PropsPattern propsPatterns[] = {
+        // REX 48 (rax..rdi) with disp8
+        { "48 8B ?? ?? 48 8B ?? ?? 48 8D ?? ?? ?? ?? ?? FF 15 ?? ?? ?? ?? "
+          "41 B8 58 00 00 00 48 85 C0 75", 3, 7 },
+        // REX 49 with SIB (r8..r15), e.g. mov rcx,[r12+0x28]
+        { "49 8B ?? ?? ?? 48 8B ?? ?? 48 8D ?? ?? ?? ?? ?? FF 15 ?? ?? ?? ?? "
+          "41 B8 58 00 00 00 48 85 C0 75", 4, 8 },
+    };
+    for (const PropsPattern& pp : propsPatterns) {
+        Pattern propsPat;
+        if (!ParsePattern(pp.text, propsPat)) continue;
+        std::vector<uint64_t> propsHits = FindAll(text, textRva, propsPat);
+        if (propsHits.empty()) continue;
+
+        size_t pi = static_cast<size_t>(propsHits[0] - textRva);
+        layout.propsManagerOffset = text[pi + pp.firstDisp];
+        layout.propsHolderOffset = text[pi + pp.secondDisp];
+        layout.subscriptionPatternRva = propsHits[0];
+
+        // `lea rb?, [rax+0x38]` after the conditional branch.
+        for (size_t k = pi + 36; k + 3 < text.size() && k < pi + 72; ++k) {
+            if ((text[k] == 0x48 || text[k] == 0x4C) && text[k + 1] == 0x8D &&
+                (text[k + 2] & 0xF8) == 0x58) {
+                layout.subscriptionOffset = text[k + 3];
+                break;
+            }
+        }
+        layout.subscriptionDerived =
+            layout.propsManagerOffset != 0 && layout.propsHolderOffset != 0 &&
+            layout.subscriptionOffset != 0;
+        break;
+    }
     return true;
 }
 
@@ -856,6 +917,283 @@ static size_t ApplyPlanToAllSafe(DWORD pid, HANDLE h, uint64_t moduleBase, DWORD
 }
 
 // ---------------------------------------------------------------------------
+// MTUserProperties + Nullable<SubscriptionInfo>  (the real license object)
+//
+// Shapr3D keeps the account's subscription in MTUserProperties:
+//   +0x08  GUID string
+//   +0x10  e-mail string
+//   +0x18  display name string
+//   +0x20  country string
+//   +0x38  88-byte Nullable<SubscriptionInfo>
+//
+// Nullable block layout (confirmed on 26.231, recovered from the
+// SubscriptionInfo constructor sub_182906860):
+//   +0x00  byte  hasValue
+//   +0x01  ..    padding (7 bytes)
+//   +0x08  payload (80 bytes):
+//         +0x00  ref   SubscriptionID (may be null)
+//         +0x08  int   subscription tier
+//         +0x0C  int   server field
+//         +0x10  int   server field
+//         +0x18  DateTimeOffset + Nullable flag at +0x28
+//         +0x30  DateTimeOffset + Nullable flag at +0x40
+//         +0x48  bool
+//
+// NOTE: the subscription tier enum differs from the dashboard enum:
+//   subscription: 0 Free, 1 Edu, 2 Solo, 3 Pro, 4 Studio, 5 Enterprise
+//   dashboard:    0 Basic, 1 Pro, 2 Edu, 3 Solo, 4 Studio, 5 Custom
+// SubscriptionPlanValue() converts one into the other.
+//
+// The page view-model copies this block once when the dashboard/project page
+// is built, so the state must be written right after the account appears (the
+// watcher does that) - writing later does not refresh an existing page VM.
+// ---------------------------------------------------------------------------
+
+static const char* PlanName(int plan);  // defined later
+
+// Last resolved MTUserProperties instance (per account manager).  Revalidated
+// on every poll so a recreated account object is picked up immediately.
+static uint64_t g_cachedProps = 0;
+static uint64_t g_cachedPropsManager = 0;
+
+static bool IsGuidStringObject(HANDLE h, uint64_t strObj) {
+    if (strObj < 0x10000) return false;
+    uint64_t mt = 0;
+    if (!ReadQword(h, strObj, mt) || mt < 0x10000) return false;
+    uint32_t len = 0;
+    if (!ReadMem(h, strObj + 8, &len, sizeof(len)) || len != 36) return false;
+
+    wchar_t buf[36];
+    if (!ReadMem(h, strObj + 0x0C, buf, sizeof(buf))) return false;
+    for (int i = 0; i < 36; ++i) {
+        wchar_t c = buf[i];
+        bool dash = (i == 8 || i == 13 || i == 18 || i == 23);
+        if (dash) {
+            if (c != L'-') return false;
+        } else if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') ||
+                     (c >= L'A' && c <= L'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A MTUserProperties instance carries a GUID string at +0x08 and at least one
+// printable account string next to it.  This fingerprint does not depend on
+// any RVA, so it also works if the manager offsets change in a future build.
+static bool IsUserPropertiesObject(HANDLE h, uint64_t moduleBase, DWORD moduleSize,
+                                   const PlanLayout& layout, uint64_t obj) {
+    if (obj < 0x10000) return false;
+    uint64_t mt = 0;
+    if (!ReadQword(h, obj, mt)) return false;
+    if (mt < moduleBase || mt >= moduleBase + moduleSize) return false;
+
+    uint64_t guid = 0;
+    if (!ReadQword(h, obj + 0x08, guid) || !IsGuidStringObject(h, guid)) return false;
+
+    uint64_t s1 = 0, s2 = 0;
+    ReadQword(h, obj + 0x10, s1);
+    ReadQword(h, obj + 0x18, s2);
+    if (!IsPrintableStringObject(h, s1) && !IsPrintableStringObject(h, s2)) return false;
+
+    uint8_t hasValue = 0;
+    if (!ReadMem(h, obj + layout.subscriptionOffset, &hasValue, 1)) return false;
+    if (hasValue > 1) return false;
+    return true;
+}
+
+static bool ResolveUserProperties(HANDLE h, uint64_t moduleBase, DWORD moduleSize,
+                                  const PlanLayout& layout, uint64_t manager,
+                                  uint64_t& props) {
+    props = 0;
+    if (!manager) return false;
+
+    // Fast path first: the account object is recreated on every refresh, so
+    // the live path is authoritative and a cached clone may be stale.
+    uint64_t holder = 0, candidate = 0;
+    if (ReadQword(h, manager + layout.propsManagerOffset, holder) && holder >= 0x10000 &&
+        ReadQword(h, holder + layout.propsHolderOffset, candidate) &&
+        IsUserPropertiesObject(h, moduleBase, moduleSize, layout, candidate)) {
+        props = candidate;
+        g_cachedProps = candidate;
+        g_cachedPropsManager = manager;
+        return true;
+    }
+
+    // Cached object: cheap and covers the moment the manager internals are
+    // being rebuilt (the path above briefly does not resolve).
+    if (g_cachedProps && g_cachedPropsManager == manager &&
+        IsUserPropertiesObject(h, moduleBase, moduleSize, layout, g_cachedProps)) {
+        props = g_cachedProps;
+        return true;
+    }
+    g_cachedProps = 0;
+
+    // Fallback: scan the GC heap around the account manager for the object
+    // fingerprint (GUID string + account strings).  Used when a rebuild moves
+    // the manager internals (the derived offsets no longer resolve).
+    uint64_t lo = (manager > 0x2000000) ? manager - 0x2000000 : 0x10000;
+    uint64_t hi = manager + 0x2000000;
+    const size_t chunkSize = 4u << 20;
+    uint64_t addr = lo;
+    while (addr < hi) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQueryEx(h, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi))) break;
+        uint64_t base = reinterpret_cast<uint64_t>(mbi.BaseAddress);
+        uint64_t size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            uint64_t start = (base > addr) ? base : addr;
+            uint64_t end = base + size;
+            if (end > hi) end = hi;
+            start = (start + 7) & ~7ULL;
+            for (uint64_t p = start; p + 0x100 <= end; p += chunkSize) {
+                size_t todo = static_cast<size_t>((end - p) < chunkSize ? (end - p) : chunkSize);
+                std::vector<uint8_t> buf(todo);
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(h, reinterpret_cast<LPCVOID>(p), buf.data(), todo, &got))
+                    continue;
+                size_t n = static_cast<size_t>(got);
+                if (n < 0x100) continue;
+                for (size_t off = 0; off + 0x100 <= n; off += 8) {
+                    uint64_t mt = 0;
+                    memcpy(&mt, buf.data() + off, 8);
+                    if (mt < moduleBase || mt >= moduleBase + moduleSize) continue;
+                    uint64_t guid = 0, s1 = 0, s2 = 0;
+                    memcpy(&guid, buf.data() + off + 0x08, 8);
+                    memcpy(&s1, buf.data() + off + 0x10, 8);
+                    memcpy(&s2, buf.data() + off + 0x18, 8);
+                    if (guid < 0x10000) continue;
+                    if (!IsGuidStringObject(h, guid)) continue;
+                    if (!IsPrintableStringObject(h, s1) && !IsPrintableStringObject(h, s2)) continue;
+                    props = p + off;
+                    g_cachedProps = props;
+                    g_cachedPropsManager = manager;
+                    return true;
+                }
+            }
+        }
+        addr = base + size;
+    }
+    return false;
+}
+
+static int PlanFromSubscriptionValue(int value) {
+    switch (value) {
+        case 3: return 1;  // Pro
+        case 1: return 2;  // Edu
+        case 2: return 3;  // Solo
+        case 4: return 4;  // Studio
+        case 5: return 5;  // Custom / Enterprise
+        default: return 0; // Basic / Free
+    }
+}
+
+struct SubscriptionState {
+    bool valid = false;
+    int plan = -1;   // user-facing plan (0..5), -1 = no subscription
+    int tier = 0;    // raw SubscriptionInfo tier value
+};
+
+static bool ReadSubscriptionState(HANDLE h, const PlanLayout& layout, uint64_t props,
+                                  SubscriptionState& state) {
+    state = SubscriptionState{};
+    if (!props) return false;
+    uint8_t block[88] = {};
+    if (!ReadMem(h, props + layout.subscriptionOffset, block, sizeof(block))) return false;
+    state.valid = true;
+    if (block[0] == 0) {
+        state.plan = -1;
+        return true;
+    }
+    int32_t tier = 0;
+    memcpy(&tier, block + 0x10, sizeof(tier));
+    state.tier = tier;
+    state.plan = PlanFromSubscriptionValue(tier);
+    return true;
+}
+
+// The subscription object uses its own tier enum, different from the display
+// tiers shown in the dashboard.  Recovered from the SubscriptionInfo
+// constructor (sub_182906860, 26.221):
+//
+//   server type 0 -> 0,  server type 1 -> 3,  server type 2 -> 2,
+//   server type 3 -> 1,  Studio is stored as 4
+//
+// and from the enum name table: Free, Edu, Solo, Pro, Studio, Enterprise.
+// So the value stored in SubscriptionInfo+0x10 (block payload +0x08) is:
+//   0 Free, 1 Edu, 2 Solo, 3 Pro, 4 Studio, 5 Enterprise
+// while the patcher's plan list (and the dashboard tier) is:
+//   0 Basic, 1 Pro, 2 Edu, 3 Solo, 4 Studio, 5 Custom
+// This function converts the user-facing plan into the subscription value.
+static int SubscriptionPlanValue(int plan) {
+    switch (plan) {
+        case 1: return 3;  // Pro
+        case 2: return 1;  // Edu
+        case 3: return 2;  // Solo
+        case 4: return 4;  // Studio
+        case 5: return 5;  // Custom / Enterprise
+        case 0:
+        default: return 0; // Basic / Free
+    }
+}
+
+// Extra bytes written into the subscription block ("--sub-field off=value").
+// Kept as a global because the watcher writes the block from several places
+// and this option is only used for diagnostics.
+static std::vector<std::pair<int, int>> g_subFields;
+// 64-bit variant for date fields ("--sub-qword off=value").
+static std::vector<std::pair<int, uint64_t>> g_subQwords;
+
+// Write the 88-byte Nullable<SubscriptionInfo> for the selected plan.  Only
+// the hasValue byte and the plan field are set; every other field stays zero,
+// which the app treats as an active, non-expiring subscription.
+static bool ApplySubscriptionState(DWORD pid, HANDLE h, uint64_t moduleBase,
+                                   DWORD moduleSize, const PlanLayout& layout,
+                                   uint64_t manager, int plan, int subTier, bool verbose) {
+    (void)pid;
+    uint64_t props = 0;
+    if (!ResolveUserProperties(h, moduleBase, moduleSize, layout, manager, props)) {
+        if (verbose) printf("  [!] %-24s MTUserProperties not found\n", "subscription state");
+        return false;
+    }
+
+    uint8_t block[88] = {};
+    block[0] = 1; // Nullable has value
+    int32_t planValue = (subTier >= 0) ? subTier : SubscriptionPlanValue(plan);
+    memcpy(block + 0x10, &planValue, sizeof(planValue));
+    for (const auto& f : g_subFields) {
+        if (f.first >= 0 && f.first + static_cast<int>(sizeof(int32_t)) <= 88) {
+            int32_t v = f.second;
+            memcpy(block + f.first, &v, sizeof(v));
+        }
+    }
+    for (const auto& f : g_subQwords) {
+        if (f.first >= 0 && f.first + static_cast<int>(sizeof(uint64_t)) <= 88) {
+            memcpy(block + f.first, &f.second, sizeof(f.second));
+        }
+    }
+
+    uint8_t current[88] = {};
+    uint64_t addr = props + layout.subscriptionOffset;
+    if (ReadMem(h, addr, current, sizeof(current)) &&
+        memcmp(current, block, sizeof(block)) == 0) {
+        return true; // already in the requested state
+    }
+
+    if (!WriteMem(h, addr, block, sizeof(block), PAGE_READWRITE)) {
+        if (verbose)
+            printf("  [-] %-24s write failed (error %lu)\n", "subscription state", GetLastError());
+        return false;
+    }
+    if (verbose) {
+        printf("  [+] %-24s plan=%d (%s) -> tier %d at 0x%llX [block +0x%X]\n",
+               "subscription state", plan, PlanName(plan), planValue,
+               static_cast<unsigned long long>(addr), layout.subscriptionOffset);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Code patches
 // ---------------------------------------------------------------------------
 
@@ -888,31 +1226,11 @@ static std::vector<CodePatch> GetCodePatches() {
           "48 8B 49 ?? E8 ?? ?? ?? ?? FE C0 0F 85 ?? ?? ?? ?? 48 8D 05",
           9, { 0xFE }, true },
 
-        // Upgrade / "Limited Access Version" info bubble builder.
-        //
-        // The function builds one of several overlay bubbles (unlockAll,
-        // UpgradeFromEDU, upgrade, getDiscount, grace-period).  When the page
-        // state byte at +0xC0 is zero it runs a chain of entitlement checks;
-        // if any of them fails it shows the "Limited Access Version" bubble,
-        // even when the plan itself is forced to Studio.  The old 26.221
-        // patches changed a jump inside this function, but they no longer
-        // suppress the bubble in 26.230 (the branch target is still inside the
-        // same builder).
-        //
-        // Jump straight to the function epilogue at the start of the
-        // `+0xC0 == 0` path.  The path only creates UI, so skipping it is safe
-        // and leaves the real entitlement/feature checks untouched.
-        // The signature is anchored on `cmp byte [r15+0xC0], al` before the
-        // branch.  This makes it unique across builds (the previous, shorter
-        // signature had two candidates).  Offsets 13..19 are wildcarded because
-        // that is the computed-jump region (E9 rel32 + NOP), so the entry stays
-        // detectable after it has already been patched (idempotent re-apply).
-        { "limited banner bubble",
-          "41 38 87 ?? ?? ?? ?? 0F 85 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 48 8B D8 48 8B 08 80 39 00 E8",
-          "41 38 87 ?? ?? ?? ?? 0F 85 ?? ?? ?? ?? E9 ?? ?? ?? ?? 90 ?? 48 8B D8 48 8B 08 80 39 00 E8",
-          13, {},
-          true, true,
-          "66 0F 6F B4 24 ?? ?? ?? ?? 48 81 C4 ?? ?? ?? ?? 41 5F 41 5E 5F 5E 5B C3" },
+        // NOTE: the old "limited banner bubble" jump patch is gone.
+        // Instead of skipping the bubble builder, the patcher now fills the
+        // real license object (MTUserProperties+0x38, see
+        // ApplySubscriptionState), so the builder itself takes the
+        // "subscription present" path and never creates the bubble.
     };
 }
 
@@ -1435,6 +1753,178 @@ static bool ApplyLegacyBubble(HANDLE h, uint64_t moduleBase,
     return ok;
 }
 
+// --- empty-snapshot bubble gate -------------------------------------------
+// The project page VM keeps its own copy of the 88-byte
+// Nullable<SubscriptionInfo> (MTUserProperties+0x38).  It copies the block
+// once, when the VM is constructed.  When Shapr3D restores a project during
+// start-up the VM is created before the account service is loaded, so the copy
+// stays empty even though this patcher already filled the real license object;
+// the bubble builder then takes the "no subscription" branch and shows
+// "Limited Access Version".
+//
+// The builder tests the snapshot flag and falls through to the entitlement
+// branch when it is zero (26.231: sub_182CBA850):
+//
+//   41 38 87 C0 00 00 00   cmp  byte [r15+0xC0], al   ; snapshot has value?
+//   0F 85 rel32            jne  has_value
+//   <entitlement branch>   ...  -> "Limited Access Version" bubble
+// has_value:
+//   <getter; Edu bubble / date checks / state 16 (no bubble)>
+//
+// A perpetual license - tier set and all dates zero, which is exactly what
+// ApplySubscriptionState writes - ends in state 16, i.e. a hidden bubble.  We
+// redirect the entitlement branch (the fall-through target of the `jne`, i.e.
+// the code right after it) to that same state-16 tail, so an empty snapshot
+// behaves like a valid perpetual license while a populated snapshot still takes
+// the untouched `jne` and keeps the original application logic.
+//
+// Anchors are structural, not address based:
+//   * `C0 00 00 00 0F 85` (disp32 0xC0 of the flag compare + jne) is unique
+//     in .text in both 26.221 and 26.231;
+//   * the state-16 tail is found inside the same .pdata function: a
+//     `mov rcx,[reg+disp32]; cmp byte [rcx],0; mov edx,imm32; call` block
+//     that is immediately followed by the function epilogue (the state-15
+//     block above it is followed by the date checks instead).
+static bool MovRcxBlockStart(const std::vector<uint8_t>& text, size_t cmpIdx,
+                             size_t& start) {
+    // cmpIdx points at `80 39 00`.  Accept [REX] 8B /r, mod=10, reg=001
+    // (mov rcx,[reg+disp32], 7 bytes; without REX 6 bytes).
+    if (cmpIdx < 6) return false;
+    uint8_t modrm = text[cmpIdx - 5];
+    if (modrm < 0x88 || modrm > 0x8F) return false;
+    if (text[cmpIdx - 6] != 0x8B) return false;
+    if (cmpIdx >= 7) {
+        uint8_t rex = text[cmpIdx - 7];
+        if (rex >= 0x40 && rex <= 0x4F) {
+            start = cmpIdx - 7;
+            return true;
+        }
+    }
+    start = cmpIdx - 6;
+    return true;
+}
+
+static bool HasEpilogue(const std::vector<uint8_t>& text, size_t from, size_t limit) {
+    size_t end = std::min(text.size(), from + limit);
+    for (size_t i = from; i + 2 < end; ++i) {
+        if (text[i] != 0x48) continue;
+        bool add = (text[i + 1] == 0x81 && text[i + 2] == 0xC4) ||
+                   (text[i + 1] == 0x83 && text[i + 2] == 0xC4);
+        if (!add) continue;
+        for (size_t j = i + 3; j < end && j < i + 20; ++j) {
+            if (text[j] == 0xC3) return true;
+        }
+    }
+    return false;
+}
+
+// State-16 tail inside [fnBegin, fnEnd): the `mov rcx,[reg+disp];
+// cmp byte [rcx],0; mov edx,imm32; call` block followed by the epilogue.
+// When nothing is followed by an epilogue (unexpected layout) the last block
+// in the function is used, because the state-16 block is the final one.
+static uint64_t FindStateTailIn(const std::vector<uint8_t>& text, uint64_t textRva,
+                                uint64_t fnBegin, uint64_t fnEnd) {
+    Pattern tail;
+    if (!ParsePattern("80 39 00 BA ?? ?? ?? ?? E8", tail)) return 0;
+    std::vector<uint64_t> tails = FindAll(text, textRva, tail);
+    uint64_t candidate = 0;
+    for (uint64_t t : tails) {
+        if (t < fnBegin || t >= fnEnd) continue;
+        size_t cmpIdx = static_cast<size_t>(t - textRva);
+        size_t start = 0;
+        if (!MovRcxBlockStart(text, cmpIdx, start)) continue;
+        candidate = textRva + start;
+        if (HasEpilogue(text, cmpIdx + tail.bytes.size(), 0x30)) return candidate;
+    }
+    return candidate;
+}
+
+static bool ApplyBubbleGate(HANDLE h, uint64_t moduleBase,
+                            const std::vector<uint8_t>& text, uint64_t textRva,
+                            bool write, bool verbose) {
+    Pattern gate;
+    if (!ParsePattern("C0 00 00 00 0F 85 ?? ?? ?? ??", gate)) return false;
+
+    std::vector<uint64_t> hits = FindAll(text, textRva, gate);
+    if (hits.empty()) {
+        if (verbose) printf("  [!] %-24s signature not found\n", "bubble gate");
+        return false;
+    }
+
+    // hits[k] is the 0xC0 displacement, `0F 85` follows 4 bytes later and the
+    // entitlement branch starts right after the 6-byte conditional jump.  That
+    // branch is only reachable by fall-through, so overwriting its first
+    // 5 bytes with `E9 rel32` leaves the populated-snapshot path untouched.
+    // If a future build produces the anchor more than once, keep the candidate
+    // whose function contains the state tail.
+    uint64_t entryRva = 0, tailRva = 0;
+    for (uint64_t hit : hits) {
+        uint64_t entry = hit + 10;          // 0xC0 + 0F 85 rel32
+        if (entry < textRva || entry + 5 > textRva + text.size()) continue;
+        uint64_t site = hit + 4;
+        uint64_t fnBegin = 0, fnEnd = 0;
+        if (!(g_pdata.valid && g_pdata.Function(site, fnBegin, fnEnd))) {
+            fnBegin = site;
+            fnEnd = site + 0x800;
+        }
+        uint64_t tail = FindStateTailIn(text, textRva, fnBegin, fnEnd);
+        if (tail > entry) {
+            entryRva = entry;
+            tailRva = tail;
+            break;
+        }
+    }
+    if (entryRva == 0) {
+        if (verbose) printf("  [!] %-24s state tail not found\n", "bubble gate");
+        return false;
+    }
+    if (hits.size() > 1 && verbose) {
+        printf("  [!] %-24s %zu anchors, using RVA 0x%llX\n", "bubble gate",
+               hits.size(), static_cast<unsigned long long>(entryRva));
+    }
+
+    const bool already = text[static_cast<size_t>(entryRva - textRva)] == 0xE9;
+    if (already) {
+        if (verbose) {
+            printf("  [=] %-24s already patched (RVA 0x%llX -> 0x%llX)\n",
+                   "bubble gate", static_cast<unsigned long long>(entryRva),
+                   static_cast<unsigned long long>(tailRva));
+        }
+        return true;
+    }
+
+    if (!write) {
+        if (verbose) {
+            printf("  [+] %-24s RVA 0x%llX -> state tail 0x%llX\n", "bubble gate",
+                   static_cast<unsigned long long>(entryRva),
+                   static_cast<unsigned long long>(tailRva));
+        }
+        return true;
+    }
+
+    int64_t rel = static_cast<int64_t>(tailRva) -
+                  static_cast<int64_t>(entryRva + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        if (verbose) printf("  [-] %-24s jump out of range\n", "bubble gate");
+        return false;
+    }
+    uint8_t bytes[5] = {0xE9, 0, 0, 0, 0};
+    int32_t rel32 = static_cast<int32_t>(rel);
+    memcpy(bytes + 1, &rel32, sizeof(rel32));
+    bool ok = WriteMem(h, moduleBase + entryRva, bytes, sizeof(bytes));
+    if (verbose) {
+        if (ok) {
+            printf("  [+] %-24s patched at RVA 0x%llX (jmp -> 0x%llX)\n",
+                   "bubble gate", static_cast<unsigned long long>(entryRva),
+                   static_cast<unsigned long long>(tailRva));
+        } else {
+            printf("  [-] %-24s write failed (error %lu)\n",
+                   "bubble gate", GetLastError());
+        }
+    }
+    return ok;
+}
+
 // Resolve the epilogue of a computed jump.  Prefer a target inside the same
 // function as the patch site (known from .pdata), then fall back to the
 // nearest plausible target within 4 KiB.  This keeps the patch correct when
@@ -1545,6 +2035,7 @@ static void ApplyCodePatches(HANDLE h, uint64_t moduleBase,
     }
     ApplyLegacyProjectCount(h, moduleBase, text, textRva, true, true);
     ApplyLegacyBubble(h, moduleBase, text, textRva, true, true);
+    ApplyBubbleGate(h, moduleBase, text, textRva, true, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1563,11 +2054,11 @@ static void PrintPlanMenu() {
 
 static int AskPlan() {
     PrintPlanMenu();
-    printf("Wybierz plan [0-5]: ");
+    printf("Choose a plan [0-5]: ");
     fflush(stdout);
     int plan = -1;
     if (scanf_s("%d", &plan) != 1 || plan < 0 || plan > 5) {
-        printf("Nieprawidlowy wybor.\n");
+        printf("Invalid choice.\n");
         return -1;
     }
     return plan;
@@ -1636,9 +2127,14 @@ struct Options {
     bool once = false;
     bool wait = true;
     bool codePatches = true;
+    bool noSubscription = false;   // diagnostic: leave MTUserProperties+0x38 empty
     bool dumpAccount = false;
     DWORD pid = 0;
+    int subTier = -1;          // advanced: force raw SubscriptionInfo tier
     const char* scanFile = nullptr;
+    // Advanced/diagnostic: extra block bytes, e.g. --sub-field 0x18=3.
+    std::vector<std::pair<int, int>> subFields;
+    std::vector<std::pair<int, uint64_t>> subQwords;
 };
 
 static bool ParseArgs(int argc, char** argv, Options& opt) {
@@ -1654,18 +2150,37 @@ static bool ParseArgs(int argc, char** argv, Options& opt) {
             opt.wait = false;
         } else if (_stricmp(a, "--no-code-patches") == 0) {
             opt.codePatches = false;
+        } else if (_stricmp(a, "--no-subscription") == 0) {
+            opt.noSubscription = true;
         } else if (_stricmp(a, "--dump-account") == 0 || _stricmp(a, "--dump") == 0) {
             opt.dumpAccount = true;
         } else if (_stricmp(a, "--pid") == 0) {
             if (++i >= argc) return false;
             opt.pid = static_cast<DWORD>(strtoul(argv[i], nullptr, 10));
+        } else if (_stricmp(a, "--sub-tier") == 0) {
+            if (++i >= argc) return false;
+            opt.subTier = atoi(argv[i]);
+            if (opt.subTier < 0 || opt.subTier > 5) return false;
+        } else if (_stricmp(a, "--sub-field") == 0) {
+            if (++i >= argc) return false;
+            int off = 0, val = 0;
+            if (sscanf_s(argv[i], "%i=%i", &off, &val) != 2) return false;
+            if (off < 0 || off > 84) return false;
+            opt.subFields.emplace_back(off, val);
+        } else if (_stricmp(a, "--sub-qword") == 0) {
+            if (++i >= argc) return false;
+            int off = 0;
+            unsigned long long val = 0;
+            if (sscanf_s(argv[i], "%i=%llu", &off, &val) != 2) return false;
+            if (off < 0 || off > 80) return false;
+            opt.subQwords.emplace_back(off, static_cast<uint64_t>(val));
         } else if (_stricmp(a, "--scan-file") == 0) {
             if (++i >= argc) return false;
             opt.scanFile = argv[i];
         } else if (_stricmp(a, "--help") == 0 || _stricmp(a, "-h") == 0) {
             return false;
         } else {
-            printf("Nieznany argument: %s\n", a);
+            printf("Unknown argument: %s\n", a);
             return false;
         }
     }
@@ -1673,16 +2188,20 @@ static bool ParseArgs(int argc, char** argv, Options& opt) {
 }
 
 static void PrintUsage() {
-    printf("Universal Shapr3D Patcher v2.0\n\n");
     PrintPlanMenu();
-    printf("\nUzycie:\n");
+    printf("\nUsage:\n");
     printf("  UniversalShapr3DPatcher.exe [--plan 0..5] [--once] [--no-wait]\n");
     printf("                              [--pid N] [--no-code-patches]\n");
     printf("  UniversalShapr3DPatcher.exe --dump-account\n");
     printf("  UniversalShapr3DPatcher.exe --scan-file Shapr3D.dll\n\n");
-    printf("Bez --plan program zapyta o plan.\n");
-    printf("Domyslnie czeka na Shapr3D, patchuje kod i utrzymuje wybrany plan.\n");
-    printf("--scan-file tylko analizuje DLL (bez uruchamiania Shapr3D).\n");
+    printf("Advanced options (diagnostics):\n");
+    printf("  --sub-tier 0..5       force a raw subscription tier\n");
+    printf("  --sub-field off=val   write an extra 4-byte field into the licence block (hex/dec)\n");
+    printf("  --sub-qword off=val   write an 8-byte field into the licence block (e.g. dates)\n");
+    printf("  --no-subscription     do not write the licence block (tests the bubble gate)\n\n");
+    printf("Without --plan the patcher asks for the plan.\n");
+    printf("By default it waits for Shapr3D, patches the code and keeps the selected plan.\n");
+    printf("--scan-file only analyzes the DLL (does not start Shapr3D).\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,7 +2226,7 @@ static void DumpAccount(HANDLE h, uint64_t moduleBase, DWORD moduleSize,
         Sleep(250);
     }
     if (!manager) {
-        printf("[-] MTAccountManager nie jest jeszcze zainicjalizowany.\n");
+        printf("[-] MTAccountManager is not initialized yet.\n");
         return;
     }
 
@@ -1735,18 +2254,18 @@ static void DumpAccount(HANDLE h, uint64_t moduleBase, DWORD moduleSize,
         return v;
     };
 
-    printf("\n[*] Struktura MTAccount (zaobserwowana, 26.x):\n");
+    printf("\n[*] MTAccount structure (observed, 26.x):\n");
     printf("    +0x000 MethodTable       0x%llX\n", static_cast<unsigned long long>(q(0x00)));
     printf("    +0x008 ref               0x%llX\n", static_cast<unsigned long long>(q(0x08)));
     printf("    +0x010 ref               0x%llX\n", static_cast<unsigned long long>(q(0x10)));
     printf("    +0x018 ref               0x%llX\n", static_cast<unsigned long long>(q(0x18)));
-    printf("    +0x020 ref (kolekcja)    0x%llX\n", static_cast<unsigned long long>(q(0x20)));
+    printf("    +0x020 ref (collection)   0x%llX\n", static_cast<unsigned long long>(q(0x20)));
     printf("    +0x028 bool              %u\n", b(0x28));
     printf("    +0x029 bool              %u\n", b(0x29));
-    printf("    +0x035 bool (stan konta) %u   <- 0 = normalny\n", b(0x35));
+    printf("    +0x035 bool (account state) %u   <- 0 = normal\n", b(0x35));
     printf("    +0x048 ref -> manager    0x%llX\n", static_cast<unsigned long long>(q(0x48)));
     printf("    +0x068 ref               0x%llX\n", static_cast<unsigned long long>(q(0x68)));
-    printf("    +0x090 ref / handle      0x%llX   <- NIE zapisywac tu planu!\n",
+    printf("    +0x090 ref / handle      0x%llX   <- do NOT write the plan here!\n",
            static_cast<unsigned long long>(q(0x90)));
     printf("    +0x0C8 ref               0x%llX\n", static_cast<unsigned long long>(q(0xC8)));
     printf("    +0x0F8 ref               0x%llX\n", static_cast<unsigned long long>(q(0xF8)));
@@ -1754,9 +2273,53 @@ static void DumpAccount(HANDLE h, uint64_t moduleBase, DWORD moduleSize,
     printf("    +0x140 int               %u\n", d(0x140));
     printf("    +0x144 int               %d\n", static_cast<int>(d(0x144)));
 
+    // The real license object: MTUserProperties + Nullable<SubscriptionInfo>.
+    if (layout.subscriptionDerived) {
+        uint64_t props = 0;
+        if (ResolveUserProperties(h, moduleBase, moduleSize, layout, manager, props)) {
+            auto p = [&](uint32_t off) -> uint64_t {
+                uint64_t v = 0;
+                ReadQword(h, props + off, v);
+                return v;
+            };
+            auto str = [&](uint32_t off) -> std::wstring {
+                return ReadManagedString(h, p(off));
+            };
+
+            printf("\n[*] MTUserProperties @ 0x%llX  (the real licence object)\n",
+                   static_cast<unsigned long long>(props));
+            printf("    +0x000 MethodTable    0x%llX\n",
+                   static_cast<unsigned long long>(p(0x00)));
+            printf("    +0x008 GUID           \"%ls\"\n", str(0x08).c_str());
+            printf("    +0x010 e-mail         \"%ls\"\n", str(0x10).c_str());
+            printf("    +0x018 first name     \"%ls\"\n", str(0x18).c_str());
+            printf("    +0x020 country        \"%ls\"\n", str(0x20).c_str());
+
+            SubscriptionState st;
+            ReadSubscriptionState(h, layout, props, st);
+            printf("    +0x%03X Nullable<SubscriptionInfo> (hasValue=%d, tier=%d, plan=%d %s)\n",
+                   layout.subscriptionOffset, st.valid && st.plan >= 0 ? 1 : 0,
+                   st.tier, st.plan, PlanName(st.plan));
+
+            uint8_t block[88] = {};
+            if (ReadMem(h, props + layout.subscriptionOffset, block, sizeof(block))) {
+                for (size_t i = 0; i < sizeof(block); i += 16) {
+                    printf("        +0x%02zX:", i);
+                    for (size_t j = 0; j < 16 && i + j < sizeof(block); ++j)
+                        printf(" %02X", block[i + j]);
+                    printf("\n");
+                }
+            }
+        } else {
+            printf("\n[*] MTUserProperties: not found (GUID/e-mail do not match)\n");
+        }
+    } else {
+        printf("\n[*] MTUserProperties: fill-function signature not found (fallback)\n");
+    }
+
     std::vector<uint64_t> teams;
     CollectTeams(h, moduleBase, moduleSize, layout, manager, teams);
-    printf("\n[*] MTTeam: %zu obiektow\n", teams.size());
+    printf("\n[*] MTTeam: %zu objects\n", teams.size());
     for (uint64_t t : teams) {
         int plan = -1;
         ReadPlanFromTeam(h, layout, t, plan);
@@ -1774,19 +2337,19 @@ static int ScanFileMode(const char* path) {
     uint64_t textRva = 0;
     DWORD textSize = 0;
     if (!LoadTextFromFile(path, text, textRva, textSize)) {
-        printf("[-] Nie mozna wczytac pliku lub to nie jest PE DLL: %s\n", path);
+        printf("[-] Cannot read the file or it is not a PE DLL: %s\n", path);
         return 1;
     }
 
     LoadPdataFromFile(path, g_pdata);
 
-    printf("[+] Plik: %s\n", path);
+    printf("[+] File: %s\n", path);
     printf("[+] .text RVA: 0x%llX, size: 0x%lX\n",
            static_cast<unsigned long long>(textRva), textSize);
     if (g_pdata.valid) {
-        printf("[+] .pdata: ok, %zu funkcji\n", g_pdata.ranges.size());
+        printf("[+] .pdata: ok, %zu functions\n", g_pdata.ranges.size());
     } else {
-        printf("[!] .pdata: brak (fallback: dopasowanie po sasiedztwie)\n");
+        printf("[!] .pdata: missing (fallback: neighbour matching)\n");
     }
 
     printf("\n[*] Code signatures\n");
@@ -1835,6 +2398,7 @@ static int ScanFileMode(const char* path) {
     ApplyProjectLimit(nullptr, 0, text, textRva, false, true);
     ApplyLegacyProjectCount(nullptr, 0, text, textRva, false, true);
     ApplyLegacyBubble(nullptr, 0, text, textRva, false, true);
+    ApplyBubbleGate(nullptr, 0, text, textRva, false, true);
 
     {
         Pattern invitePat;
@@ -1868,7 +2432,7 @@ static int ScanFileMode(const char* path) {
 
     PlanLayout layout;
     if (!DerivePlanLayout(text, textRva, layout)) {
-        printf("\n[-] Nie znaleziono wzorca obiektu licencji/planu.\n");
+        printf("\n[-] Licence/plan object pattern not found.\n");
         return 2;
     }
     printf("\n[*] Team license layout\n");
@@ -1877,6 +2441,15 @@ static int ScanFileMode(const char* path) {
     printf("    manager object   : +0x%X\n", layout.managerOffset);
     printf("    team plan offset : 0x%X (Nullable header 0x%X)\n",
            layout.planOffset, layout.planOffset - 4);
+    if (layout.subscriptionDerived) {
+        printf("    subscription RVA : 0x%llX\n",
+               static_cast<unsigned long long>(layout.subscriptionPatternRva));
+        printf("    subscription path: manager+0x%X -> +0x%X -> block +0x%X (88 B)\n",
+               layout.propsManagerOffset, layout.propsHolderOffset,
+               layout.subscriptionOffset);
+    } else {
+        printf("    subscription     : fill-function signature NOT FOUND\n");
+    }
     return 0;
 }
 
@@ -1890,6 +2463,8 @@ int main(int argc, char** argv) {
         PrintUsage();
         return 1;
     }
+    g_subFields = opt.subFields;
+    g_subQwords = opt.subQwords;
     if (opt.scanFile) {
         return ScanFileMode(opt.scanFile);
     }
@@ -1904,14 +2479,14 @@ int main(int argc, char** argv) {
 
     if (!opt.dumpAccount) {
         if (!WritePlanFile(opt.plan)) {
-            printf("[!] Nie mozna zapisac plan.txt (plan i tak zostanie zastosowany).\n");
+            printf("[!] Cannot write plan.txt (the plan is applied anyway).\n");
         }
-        printf("[*] Wybrany plan: %d (%s)\n", opt.plan, PlanName(opt.plan));
+        printf("[*] Selected plan: %d (%s)\n", opt.plan, PlanName(opt.plan));
 
         DWORD other = FindOtherInstance();
         if (other != 0) {
-            printf("[*] Patcher juz dziala (PID %lu) - plan.txt zaktualizowany.\n", other);
-            printf("    Dzialajaca instancja przelaczy plan w ciagu 250 ms.\n");
+            printf("[*] Patcher is already running (PID %lu) - plan.txt updated.\n", other);
+            printf("    The running instance will switch the plan within 250 ms.\n");
             return 0;
         }
     }
@@ -1921,12 +2496,12 @@ int main(int argc, char** argv) {
         Target target;
         if (!FindShapr3DProcess(opt.pid, target)) {
             if (!opt.wait || opt.once) {
-                printf("[-] Shapr3D.exe nie jest uruchomiony (lub brak uprawnien).\n");
-                printf("    Uruchom patcher jako Administrator.\n");
+                printf("[-] Shapr3D.exe is not running (or access denied).\n");
+                printf("    Run the patcher as Administrator.\n");
                 return 1;
             }
             if (firstIteration) {
-                printf("[*] Czekam na uruchomienie Shapr3D.exe... (Ctrl+C aby przerwac)\n");
+                printf("[*] Waiting for Shapr3D.exe... (Ctrl+C to stop)\n");
             }
             firstIteration = false;
             Sleep(1000);
@@ -1935,7 +2510,7 @@ int main(int argc, char** argv) {
         firstIteration = false;
 
         if (!target.process) {
-            printf("[-] Nie mozna otworzyc procesu PID %lu. Uruchom jako Administrator.\n",
+            printf("[-] Cannot open process PID %lu. Run as Administrator.\n",
                    target.pid);
             return 1;
         }
@@ -1945,14 +2520,14 @@ int main(int argc, char** argv) {
                static_cast<unsigned long long>(target.moduleBase), target.moduleSize);
 
         if (!LoadOriginalModuleText(target.process, target.moduleBase)) {
-            printf("[!] Nie mozna odczytac oryginalnego .text z pliku DLL (fallback: snapshot).\n");
+            printf("[!] Cannot read the original .text from the DLL file (fallback: snapshot).\n");
         }
 
         std::vector<uint8_t> text;
         uint64_t textRva = 0;
         DWORD textSize = 0;
         if (!ReadTextSection(target.process, target.moduleBase, text, textRva, textSize)) {
-            printf("[-] Nie mozna odczytac sekcji .text.\n");
+            printf("[-] Cannot read the .text section.\n");
             CloseHandle(target.process);
             if (opt.once) return 1;
             Sleep(1000);
@@ -1961,9 +2536,9 @@ int main(int argc, char** argv) {
         printf("[+] .text RVA: 0x%llX, size: 0x%lX\n",
                static_cast<unsigned long long>(textRva), textSize);
         if (!ReadPdataSection(target.process, target.moduleBase, g_pdata)) {
-            printf("[!] Nie mozna odczytac .pdata (fallback: dopasowanie po sasiedztwie).\n");
+            printf("[!] Cannot read .pdata (fallback: neighbour matching).\n");
         } else {
-            printf("[+] .pdata: %zu funkcji\n", g_pdata.ranges.size());
+            printf("[+] .pdata: %zu functions\n", g_pdata.ranges.size());
         }
 
         if (opt.codePatches) {
@@ -1978,8 +2553,8 @@ int main(int argc, char** argv) {
 
         PlanLayout layout;
         if (!DerivePlanLayout(text, textRva, layout)) {
-            printf("[-] Nie znaleziono wzorca obiektu licencji/planu.\n");
-            printf("    Ta wersja Shapr3D moze miec inny uklad - zaktualizuj sygnatury.\n");
+            printf("[-] Licence/plan object pattern not found.\n");
+            printf("    This Shapr3D version may use a different layout - update the signatures.\n");
             CloseHandle(target.process);
             return 2;
         }
@@ -1990,6 +2565,14 @@ int main(int argc, char** argv) {
         printf("    manager object   : +0x%X\n", layout.managerOffset);
         printf("    team plan offset : 0x%X (Nullable header 0x%X)\n",
                layout.planOffset, layout.planOffset - 4);
+        if (layout.subscriptionDerived) {
+            printf("    subscription     : manager+0x%X -> +0x%X -> block +0x%X (pattern RVA 0x%llX)\n",
+                   layout.propsManagerOffset, layout.propsHolderOffset,
+                   layout.subscriptionOffset,
+                   static_cast<unsigned long long>(layout.subscriptionPatternRva));
+        } else {
+            printf("    subscription     : fill-function pattern not found (fallback offsets 0x28/0x10/0x38)\n");
+        }
 
         if (opt.dumpAccount) {
             DumpAccount(target.process, target.moduleBase, target.moduleSize, layout);
@@ -2004,10 +2587,15 @@ int main(int argc, char** argv) {
                 if (!manager) Sleep(500);
             }
             if (!manager) {
-                printf("[-] Konto/zespol nie jest jeszcze zainicjalizowany (sprobuj bez --once).\n");
+                printf("[-] Account/team is not initialized yet (try without --once).\n");
                 CloseHandle(target.process);
                 return 3;
             }
+
+            // Fill the license object before the dashboard/project page VM is
+            // built.  The block is small; write it on every round so the state
+            // is in place as soon as the account object appears.
+            size_t subWrites = 0;
 
             // The app creates several MTTeam clones over the first seconds
             // (account sync, dashboard VM, project service).  Patch whatever
@@ -2017,6 +2605,13 @@ int main(int argc, char** argv) {
             for (int round = 0; round < 40; ++round) {
                 ReadQword(target.process, target.moduleBase + layout.staticRva, manager);
                 if (!manager) break;
+
+                if (!opt.noSubscription &&
+                    ApplySubscriptionState(target.pid, target.process, target.moduleBase,
+                                           target.moduleSize, layout, manager, opt.plan,
+                                           opt.subTier, round == 0)) {
+                    ++subWrites;
+                }
 
                 std::vector<uint64_t> teams;
                 if (!CollectTeams(target.process, target.moduleBase, target.moduleSize,
@@ -2044,8 +2639,13 @@ int main(int argc, char** argv) {
                                        opt.plan, true);
             }
 
+            if (subWrites > 0) {
+                printf("[+] Licence (MTUserProperties+0x38): plan=%d (%s)\n",
+                       opt.plan, PlanName(opt.plan));
+            }
+
             if (totalWritten > 0) {
-                printf("[+] Plan ustawiony na %d (%s) w %zu obiektach MTTeam:\n",
+                printf("[+] Plan set to %d (%s) in %zu MTTeam objects:\n",
                        opt.plan, PlanName(opt.plan), totalWritten);
                 for (uint64_t t : lastTeams) {
                     int current = -1;
@@ -2057,22 +2657,24 @@ int main(int argc, char** argv) {
                 CloseHandle(target.process);
                 return 0;
             }
-            printf("[-] Nie udalo sie zapisac planu w obiektach MTTeam.\n");
+            printf("[-] Failed to write the plan into MTTeam objects.\n");
             CloseHandle(target.process);
             return 3;
         }
 
-        printf("\n[*] Tryb watch: utrzymuje plan; Ctrl+C konczy.\n");
+        printf("\n[*] Watch mode: keeping the plan; Ctrl+C stops.\n");
         uint64_t lastManager = 0;
         std::vector<uint64_t> teams;
         int lastPlan = -1;
         int lastCount = -1;
+        int lastSubPlan = -2;
         int scanTick = 0;
+        const ULONGLONG watchStart = GetTickCount64();
         while (true) {
             int filePlan = ReadPlanFile();
             if (filePlan >= 0 && filePlan != opt.plan) {
                 opt.plan = filePlan;
-                printf("[*] Zmiana planu z pliku plan.txt: %d (%s)\n",
+                printf("[*] Plan changed from plan.txt: %d (%s)\n",
                        opt.plan, PlanName(opt.plan));
                 if (opt.codePatches) {
                     ApplyDisplayPlan(target.process, target.moduleBase, text,
@@ -2083,17 +2685,29 @@ int main(int argc, char** argv) {
                                            textRva, opt.plan, true);
                 }
                 lastPlan = -1;
-                scanTick = 9999; // refresh the clone list on plan change
+                lastSubPlan = -2;  // re-write the license block for the new plan
+                scanTick = 9999;   // refresh the clone list on plan change
             }
 
             DWORD wait = WaitForSingleObject(target.process, 0);
             if (wait == WAIT_OBJECT_0) {
-                printf("[!] Shapr3D.exe zakonczyl sie, czekam na nowy proces...\n");
+                printf("[!] Shapr3D.exe exited, waiting for a new process...\n");
                 break;
             }
 
             uint64_t manager = 0;
             if (ReadQword(target.process, target.moduleBase + layout.staticRva, manager) && manager) {
+                // Keep the real license object in the requested state.  This is
+                // cheap (no write when the 88 bytes already match) and covers
+                // account refreshes, which recreate the object.
+                bool announce = (opt.plan != lastSubPlan);
+                if (!opt.noSubscription &&
+                    ApplySubscriptionState(target.pid, target.process, target.moduleBase,
+                                           target.moduleSize, layout, manager, opt.plan,
+                                           opt.subTier, announce)) {
+                    lastSubPlan = opt.plan;
+                }
+
                 if (manager != lastManager) {
                     teams.clear(); // account/team state was recreated
                     lastManager = manager;
@@ -2101,13 +2715,13 @@ int main(int argc, char** argv) {
                 }
 
                 ++scanTick;
-                bool needScan = teams.empty() || scanTick >= 20; // ~5 s refresh (clones appear during sync)
+                bool needScan = teams.empty() || scanTick >= 100; // ~5 s refresh (clones appear during sync)
                 if (needScan) {
                     std::vector<uint64_t> found;
                     if (CollectTeams(target.process, target.moduleBase, target.moduleSize,
                                      layout, manager, found)) {
                         teams.swap(found);
-                        printf("[*] MTTeam: %zu obiektow (skan)\n", teams.size());
+                        printf("[*] MTTeam: %zu objects (scan)\n", teams.size());
                         lastPlan = -1;
                     } else if (teams.empty()) {
                         uint64_t seed = 0;
@@ -2128,14 +2742,19 @@ int main(int argc, char** argv) {
                                                         layout, teams, opt.plan);
                     if (written > 0 &&
                         (opt.plan != lastPlan || static_cast<int>(written) != lastCount)) {
-                        printf("[+] teamow=%zu -> plan=%d (%s)\n",
+                        printf("[+] teams=%zu -> plan=%d (%s)\n",
                                written, opt.plan, PlanName(opt.plan));
                         lastPlan = opt.plan;
                         lastCount = static_cast<int>(written);
                     }
                 }
             }
-            Sleep(250);
+            // The page VM copies the license block once, right after it is
+            // created, so the window between the app's own account object and
+            // our write must stay very small.  Poll hard for the first 30 s
+            // (start-up), then fall back to a cheap steady rate.
+            ULONGLONG elapsed = GetTickCount64() - watchStart;
+            Sleep(elapsed < 30000 ? 3 : 50);
         }
 
         CloseHandle(target.process);

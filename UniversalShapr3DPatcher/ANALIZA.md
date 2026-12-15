@@ -211,27 +211,134 @@ else
 Wszystkie te checki dotyczą stanu subskrypcji/konta, nie samego pola planu.
 Dlatego ustawienie `MTTeam+0x94 = 4` nie usuwa bąbelka.
 
-Nowy patch `limited banner bubble`:
+### 6.1. Dlaczego bąbelek powstaje i jak go naprawdę usunąć
 
-* szuka sekwencji
+Budowniczy bąbelka (26.231 `sub_182CBA850`, RVA `0x2CBA850`) sprawdza
+**skopiowaną** subskrypcję na obiekcie strony:
 
-  ```
-  0F 85 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 8B D8 48 8B 08 80 39 00 E8
-  ```
+```c
+if (pageVM + 0xC0) {                       // hasValue kopii Nullable
+    NullableGet(pageVM + 0xC0, &payload);
+    if (payload.tier == 1)                 // Edu
+        bubble(unlockAll + UpgradeFromEDU.message);
+    else if (dateValid(payload.expiration))
+        bubble(inGracePeriod + GracePeriod.seeDetails);
+    else
+        state(16);                         // brak bąbelka
+} else {
+    /* checki uprawnień → „Limited Access Version” / „Upgrade” */
+}
+```
 
-  (dwa wystąpienia w `.text`),
-* wybiera to, po którym w odległości ≤ `0x1000` występuje epilog
+Kluczowy jest `pageVM + 0xC0`: to 88-bajtowa kopia
+`Nullable<SubscriptionInfo>` z `MTUserProperties+0x38`, tworzona **raz**, przy
+budowie strony. Gdy jest pusta (`hasValue == 0`), aplikacja idzie ścieżką
+uprawnień i pokazuje „Limited Access Version”.
 
-  ```
-  66 0F 6F B4 24 ?? ?? ?? ?? 48 81 C4 ?? ?? ?? ?? 41 5F 41 5E 5F 5E 5B C3
-  ```
+Kolejność zdarzeń przy starcie Shapr3D jest niekorzystna: project page VM
+powstaje bardzo wcześnie (zanim konto/`MTUserProperties` zostanie wypełnione),
+więc jego kopia bywa pusta mimo poprawnego obiektu licencji. Test
+`--no-code-patches` z poprawnym tierem (plan 2, tier 1) nadal pokazuje
+„Limited Access Version” — czyli sam zapis bloku nie wystarcza.
 
-* wstawia `E9 rel32 90` na początku gałęzi `MTAccount+0xC0 == 0`, przeskakując
-  do epilogu funkcji.
+Dlatego patcher robi dwie niezależne rzeczy:
 
-To usuwa wyłącznie bąbelek UI. Nie zmienia checków uprawnień ani logiki
-projektów/eksportu. W teście na 26.230 po patchu w drzewie UIA nie ma już
-tekstu „Limited Access Version” ani „Upgrade” w otwartym projekcie.
+1. **wypełnia prawdziwy obiekt licencji** (`MTUserProperties+0x38`) — z niego
+   korzystają feature-checki i inne ścieżki aplikacji;
+2. **bubble gate** — gdy kopia na page VM jest pusta, budowniczy bąbelka
+   dostaje ścieżkę dokładnie taką, jak dla licencji perpetualnej
+   (`state 16` = brak bąbelka). Wypełniona kopia zachowuje oryginalną logikę
+   aplikacji (Edu / karencja / brak bąbelka).
+
+### 6.1a. Bubble gate — pusty snapshot ≠ „Limited Access”
+
+Budowniczy (26.231 `sub_182CBA850`) testuje flagę kopii i przy zerze spada do
+gałęzi uprawnień:
+
+```asm
+41 38 87 C0 00 00 00   cmp  byte [r15+0xC0], al   ; kopia ma wartość?
+0F 85 rel32            jne  has_value
+<gałąź uprawnień>      ; -> „Limited Access Version”
+has_value:
+  getter; tier==1 -> bąbelek Edu
+          data ważna -> bąbelek karencji
+          inaczej -> state(16)  ; brak bąbelka
+```
+
+Licencja perpetualna (tier ustawiony, daty zerowe — dokładnie to zapisuje
+patcher) kończy w `state(16)`. Patch wpisuje `E9 rel32` na **początku gałęzi
+uprawnień** (adres fall-through po `jne`), więc pusta kopia zachowuje się jak
+ważna licencja bez terminu, a wypełniona kopia nadal wchodzi przez nietknięte
+`jne` w oryginalną logikę (Edu / karencja / `state 16`).
+
+Adresowanie jest strukturalne, nie po RVA:
+
+* kotwica `C0 00 00 00 0F 85` (disp32 `0xC0` z `cmp` + `jne`) jest unikalna
+  w `.text` w 26.221 i 26.231;
+* ogon `state(16)` jest szukany **wewnątrz funkcji z `.pdata`**: wzorzec
+  `mov rcx,[reg+disp]; cmp byte [rcx],0; mov edx,imm32; call`, po którym
+  natychmiast następuje epilog funkcji (`add rsp` + `pop` + `ret`). Blok
+  `state(15)` powyżej ma po sobie sprawdzanie dat, więc nie pasuje.
+
+Wynik: 26.221 `0x2C70004 → 0x2C703ED`, 26.231 `0x2CBA8A4 → 0x2CBAC8D`.
+
+Że kopia na page VM jest jednak wypełniana, gdy blok zdążył powstać przed
+budową strony, potwierdza plan 2 (tier `1`): aplikacja pokazuje wtedy swój
+bąbelek „For Educational Purposes Only”. Pusta kopia (start z przywróconym
+projektem) daje `state(16)`, czyli brak bąbelka.
+
+### 6.2. `Nullable<SubscriptionInfo>` — układ 88 bajtów
+
+Z konstruktora `sub_182906860` (26.221, RVA `0x2906860`):
+
+```c
+RhpInitMultibyte(dst, 0, 88);          // dst = Nullable<SubscriptionInfo>
+RhpCopyMultibyte(dst + 8, &value, 80); // payload 80 B
+ dst[0] = 1;                           // hasValue
+```
+
+czyli `hasValue` jest pod `+0x00`, a payload (80 B) pod `+0x08`. Payload:
+
+| offset | typ | znaczenie |
+|---:|---|---|
+| `+0x00` | ref | SubscriptionID (może być `0`) |
+| `+0x08` | int | tier subskrypcji |
+| `+0x0C` | int | pole serwerowe (typ/okres) |
+| `+0x10` | int | pole serwerowe (porównywane z `3` w checku feature 0) |
+| `+0x18` | DateTimeOffset | data początkowa + flaga `Nullable` pod `+0x28` |
+| `+0x30` | DateTimeOffset | data końcowa + flaga `Nullable` pod `+0x40` |
+| `+0x48` | bool | flaga (m.in. ścieżka Edu) |
+
+Konstruktor mapuje typ subskrypcji z serwera na tier:
+
+```c
+switch (serverType) {
+  case 0: tier = 0; break;   // Free
+  case 1: tier = 3; break;   // Pro
+  case 2: tier = 2; break;   // Solo
+  case 3: tier = 1; break;   // Edu
+}
+// osobna gałąź seat-based (Studio) ustawia tier = 4
+// osobna gałąź credit-based ustawia tier = 4
+```
+
+Nazwy enumu (z tabeli metadanych): `Free, Edu, Solo, Pro, Studio, Enterprise`,
+czyli **kolejność tierów subskrypcji to 0 Free, 1 Edu, 2 Solo, 3 Pro, 4 Studio,
+5 Enterprise** — inna niż enum wyświetlany w UI (`0 Basic, 1 Pro, 2 Edu,
+3 Solo, 4 Studio, 5 Custom`). Stąd mapowanie w `SubscriptionPlanValue()`.
+
+Patcher zapisuje `hasValue = 1` i tier; daty zostają zerowe. Sprawdzone na
+`26.231`: wyzerowane daty dają gałąź `state 16` (bez bąbelka karencji), a
+wpisanie przyszłej daty również nie tworzy bąbelka (data nie jest „w okresie
+karencji”), więc wersja z zerami jest bezpieczniejsza i stabilna.
+
+> Uwaga: sam obiekt licencji nie zastępuje wszystkich checków. Limit projektów
+> w tej wersji jest liczony osobną ścieżką (helper `cmp edx,12; sete al; ret`
+> + licznik starych projektów), dlatego patche `project limit`,
+> `feature stub` i `legacy project count` nadal są potrzebne. Test
+> `--no-code-patches` z poprawnym tierem pokazuje paywall
+> „Create unlimited projects with Shapr3D Solo” — czyli te checki nie czytają
+> `Nullable<SubscriptionInfo>`, tylko własne flagi.
 
 ## 7. Podejście uniwersalne
 
@@ -242,29 +349,38 @@ tekstu „Limited Access Version” ani „Upgrade” w otwartym projekcie.
    * offset wartości planu z `cmp dword [r8+disp], 2`.
 4. Zbierz wszystkie `MTTeam` (ścieżką menedżera lub skanem sterty) i zapisz
    plan przy wstrzymanych wątkach, po ponownej walidacji wskaźnika.
-5. W trybie watch powtarzaj co ~250 ms; co ~30 s robij pełny rescan, bo
-   Shapr3D tworzy nowe klony Team po odświeżeniu konta.
+5. W trybie watch utrzymuj **obiekt licencji** i plan zespołów: pierwsze 30 s
+   co 3 ms (page VM kopiuje blok tuż po starcie), potem co 50 ms; co ~5 s pełny
+   rescan klonów Team, bo Shapr3D tworzy nowe klony po odświeżeniu konta.
+   Ponieważ page VM potrafi skopiować pusty blok zanim konto się pojawi,
+   budowniczy bąbelka ma dodatkowy patch `bubble gate` (sekcja 6.1a): pusta
+   kopia kończy w `state(16)`, tak jak pełna licencja perpetualna.
 6. `plan.txt` obok EXE jest wspólnym źródłem wyboru — działający watcher
-   przełącza plan bez restartu i bez walki dwóch instancji.
+   przełącza plan bez restartu i bez walki dwóch instancji (plik czytany co
+   250 ms).
 
 ## 8. Sygnatury i wyniki
 
-| element | 26.221 RVA | 26.230 RVA |
-|---|---:|---:|
-| feature stub | `0x1CB0980` | `0x1CC92E0` |
-| project limit | `0x2C7BCD0` | `0x2CC4D80` |
-| permission gate 25CA | `0x25CA03A` | `0x25FFF5A` |
-| JT export gate | `0x26EDA89` | `0x2727D79` |
-| legacy project count | `0x2C7BD3D` | `0x2CC4DED` |
-| legacy bubble jump | `0x2C701B5` | `0x2CB9345` |
-| legacy bubble message | `0x2C703F7` | `0x2CB9425` |
-| limited banner (branch) | `0x2C70004`* | `0x2CB9194` |
-| plan pattern | `0x293F4F4` | `0x297B364` |
-| manager static | `0x1521988` | `0x1505918` |
+| element | 26.221 RVA | 26.230 RVA | 26.231 RVA |
+|---|---:|---:|---:|
+| feature stub | `0x1CB0980` | `0x1CC92E0` | `0x1CC92E0` |
+| project limit | `0x2C7BCD0` | `0x2CC4D80` | `0x2CC64A0` |
+| permission gate 25CA | `0x25CA03A` | `0x25FFF5A` | `0x260028A` |
+| JT export gate | `0x26EDA89` | `0x2727D79` | `0x27280D9` |
+| legacy project count | `0x2C7BD3D` | `0x2CC4DED` | `0x2CC64FD` |
+| legacy bubble | 221 only (`0xF`) | not applicable (`0x10`) | not applicable (`0x10`) |
+| subscription fill | `0x25D587B` | — | `0x260BA8B` |
+| plan pattern | `0x2AD4850`** | `0x2B19D40`** | `0x2B1A8B0`** |
+| manager static | `0x1521988` | `0x1505918` | `0x1505918` |
 
-\* RVA wyliczany przez patch (match + 6), nie jest stałą w kodzie.
+Wersja 26.231.12704.0 `#965bd644`: SHA256
+`1F73ED095F2C542B8828232611A516C7FE759272E75F07043EA36576D7E18939`
+(`Shapr3D.dll`, 52 823 552 B, `.text` `0x16CC000`, `.pdata` 136 600 funkcji).
 
-Test runtime na 26.230:
+\* RVA epilogu wyliczany przez patch (dopasowanie funkcji + `.pdata`), nie jest stałą w kodzie.
+\** Trafienie wzorca C (`sub_...` mapujące tier → nazwę); RVA może się różnić między przebudowami.
+
+Test runtime na 26.230 i 26.231:
 
 ```
 manager = 0x188967EADB0
@@ -273,12 +389,46 @@ team    = 0x188968F0D08   ("slavek's Team")
 [team+0x90] = 0x0000000400000001   (Studio, hasValue=1)
 ```
 
-Po patchu:
+Po patchu (26.230/26.231):
 
 * projekt tworzy się i otwiera bez crashu `mrt100_app.dll`,
-* import otwiera natywny dialog wyboru pliku,
+* import otwiera natywny dialog wyboru pliku (UIA: okno „Open”),
 * eksporty i wizualizacja działają,
-* brak bąbelka „Limited Access Version” w otwartym projekcie.
+* brak bąbelka „Limited Access Version” w otwartym projekcie (plany 0, 1, 3, 4,
+  5; plan 2 Edu pokazuje bąbelek Edu — tak zachowuje się prawdziwa licencja Edu),
+* `--once` na 26.231: `project limit` patchowany pod `0x2CC64A0`, plan 4
+  zapisany do wszystkich znalezionych `MTTeam`,
+* dashboard po powrocie z projektu (26.231, plany 0–5):
+
+| plan | karta | przycisk |
+|---:|---|---|
+| 0 | „Free · 1 member” | „Upgrade” |
+| 1 | „Pro · 1 member” | „Invite Members” |
+| 2 | „Edu · 1 member” | „Upgrade” |
+| 3 | „Solo · 1 member” | „Invite Members” |
+| 4 | „Studio · 1 member” | „Invite Members” |
+| 5 | „Custom Plan · 1 member” | „Invite Members” |
+
+Testy powtarzalne: plan 4 otwarcie projektu + `New Project` 4/4 bez bąbelka i
+bez paywalla; blok licencji w pamięci utrzymuje się (`01 … tier`).
+
+### 8.0.1. `.pdata` — dlaczego dopasowania są odporne na przebudowę
+
+Sam wzorzec bajtowy nie wystarcza, gdy ta sama sekwencja występuje w kilku
+funkcjach. Patcher czyta więc tablicę `RUNTIME_FUNCTION` z `.pdata`
+(`BeginAddress`, `EndAddress`) i używa jej jako dodatkowego warunku:
+
+* `feature stub` i `project limit` muszą zaczynać się dokładnie w
+  `BeginAddress` — to odrzuca `mov al,1; ret` będące końcówką większej funkcji,
+* `subscription fill` jest znajdowany po kształcie
+  (`mov rcx,[manager+0x28]; mov rcx,[rcx+0x10]; ... mov r8d,0x58; ...
+  lea rb?,[rax+0x38]`) — offsety `0x28/0x10/0x38` są **odczytywane z kodu**,
+  a nie zaszyte; jeśli wzorzec zniknie, obiekt jest szukany po odcisku
+  (GUID + e-mail + stringi konta) skanem sterty wokół menedżera,
+* `project limit` znajduje funkcję 7-bajtową po rozmiarze z `.pdata` i treści
+  (`cmp edx,imm; sete al; ret` lub jej warianty po patchu), więc kolejność
+  helperów `sete`/`setne` nie ma znaczenia — w 26.231 jest odwrotna niż w
+  26.221/26.230.
 
 Etykieta planu: dashboard liczy ją przez `sub_182B193F0` (czyta `MTTeam+0x94`)
 i zapisuje wynik w cache widoku. Sam późny zapis pamięci nie odświeża cache,
@@ -288,7 +438,9 @@ Dzięki temu każde zapytanie o nazwę planu (dashboard, team switcher, tooltipy
 zwraca wybrany plan, niezależnie od tego, którą kopię `MTTeam` widzi UI.
 Zweryfikowane runtime: karta zespołu pokazuje „Studio  1 member”.
 
-## 8a. Przycisk „Upgrade…” w dashboardzie
+## 8a. Przycisk „Upgrade…” w dashboardzie (analiza historyczna)
+
+> Rozwiązanie opisane w 8b (patch gettera) zastąpiło wnioski z tej sekcji.
 
 Karta zespołu pokazuje nazwę planu oraz link „Upgrade…”. Ten link **nie** jest
 wyliczany z planu zespołu (`MTTeam+0x94`) — po ustawieniu wszystkich klonów na
@@ -365,7 +517,20 @@ Po aktualizacji uruchom:
 UniversalShapr3DPatcher.exe --scan-file "C:\...\Shapr3D.dll"
 ```
 
-Jeśli któraś sygnatura zniknie, trzeba ją zaktualizować na podstawie nowego
-disassembly. Offset planu jest wyliczany z wzorca `cmp dword [r8+disp],2`, więc
-jego zmiana nie wymaga zmian w kodzie. Resolver Teamu ma fallback skanem sterty,
-więc zmiana ścieżki `manager+0x68 -> ... -> +0x60` nie łamie patchera.
+Skan pokazuje, które sygnatury nadal mają 1 trafienie, a które zniknęły.
+Zasady, które utrzymują uniwersalność:
+
+* **żadnych zaszytych RVA** — adresy są liczone z `rel32`/`disp32`,
+* **wildcardy na displacementach i paddingach**, które kompilator może zmienić,
+* **findery strukturalne** dla funkcji jednowierszowych (`.pdata` + treść),
+* **wybór epilogu po `.pdata`**, a nie po odległości od przypadkowego trafienia,
+* **gate po semantyce** (np. `legacy bubble` tylko dla message id `0xF`),
+* **wykrywanie stanu „already patched”** dla każdego wariantu (nowy, stary
+  5-bajtowy stub, stary `xor rax,rax` w project limit), więc restart patchera
+  nie psuje już działającej instancji,
+* **idempotentne sygnatury** — region patchowany jest wildcardem, dzięki czemu
+  ponowne uruchomienie i zmiana planu w locie nadal trafiają w to samo miejsce.
+
+Offset planu jest wyliczany z wzorca `cmp dword [r8+disp],2`, więc jego zmiana
+nie wymaga zmian w kodzie. Resolver Teamu ma fallback skanem sterty, więc zmiana
+ścieżki `manager+0x68 -> ... -> +0x60` nie łamie patchera.
