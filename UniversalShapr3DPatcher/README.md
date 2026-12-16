@@ -153,6 +153,7 @@ Diagnostic options (not needed for normal use):
 
 ## What it does (short version)
 
+- import JT/NX/CATIA/Creo/Solid Edge
 - Fills the app's real licence object (`MTUserProperties` + `Nullable<SubscriptionInfo>`)
   with the selected plan, so plan-dependent logic sees a real subscription.
 - Hides the "Limited Access Version" banner in the editor. The project page keeps
